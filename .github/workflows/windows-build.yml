@@ -1,0 +1,81 @@
+name: windows-build
+
+on:
+  push:
+    branches: [windows-build]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Git long paths
+        run: git config --global core.longpaths true
+
+      - name: Flutter SDK (version from .fvmrc, sha256-checked)
+        run: |
+          $v = (Get-Content .fvmrc -Raw | ConvertFrom-Json).flutter
+          $base = 'https://storage.googleapis.com/flutter_infra_release/releases'
+          $m = Invoke-RestMethod "$base/releases_windows.json"
+          $r = $m.releases | Where-Object { $_.version -eq $v -and $_.channel -eq 'stable' } | Select-Object -First 1
+          if (-not $r) { throw "Flutter $v not found in releases_windows.json" }
+          $zip = "$env:RUNNER_TEMP\flutter.zip"
+          Invoke-WebRequest -UseBasicParsing "$base/$($r.archive)" -OutFile $zip
+          $h = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
+          if ($h -ne $r.sha256) { throw "SHA256 mismatch: $h vs $($r.sha256)" }
+          Write-Host "Flutter $v sha256 ok"
+          tar -xf $zip -C $env:RUNNER_TEMP
+          "$env:RUNNER_TEMP\flutter\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+          "FLUTTER_VERSION=$v" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+
+      - name: Flutter setup
+        run: |
+          flutter --disable-analytics
+          flutter --version
+          flutter config --enable-windows-desktop
+
+      - name: flutter doctor
+        continue-on-error: true
+        run: flutter doctor -v
+
+      - name: flutter pub get
+        run: flutter pub get
+
+      - name: flutter build windows --release
+        run: flutter build windows --release
+
+      - name: Collect artifact
+        run: |
+          $rel = 'build\windows\x64\runner\Release'
+          if (-not (Test-Path "$rel\termphin.exe")) { throw 'termphin.exe missing' }
+          $upstream = (git rev-parse HEAD~1).Trim()
+          $short = $upstream.Substring(0, 10)
+          $appVersion = (Select-String -Path pubspec.yaml -Pattern '^version:\s*(\S+)').Matches[0].Groups[1].Value -replace '\+', '_'
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -property catalog_productDisplayVersion
+          $name = "termphin-windows-x64-$appVersion-$short"
+          @(
+            "upstream_commit=$upstream"
+            "workflow_commit=$env:GITHUB_SHA"
+            "app_version=$appVersion"
+            "flutter=$env:FLUTTER_VERSION"
+            "visual_studio=$vs"
+            "termphin_exe_sha256=$((Get-FileHash -Algorithm SHA256 "$rel\termphin.exe").Hash)"
+            "run=$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID"
+          ) | Set-Content -Encoding ascii "$rel\build-info.txt"
+          Get-Content "$rel\build-info.txt"
+          "ARTIFACT_NAME=$name" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ARTIFACT_NAME }}
+          path: build/windows/x64/runner/Release/
+          retention-days: 14
